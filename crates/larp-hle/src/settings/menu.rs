@@ -673,6 +673,12 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
+/// Options that a running title must not be given: it read a null pointer the moment this one
+/// reached it live (13.12.2026, `shadow_alpha_tinted_shadows` off -> on at 22:22:48: an access
+/// violation 0xc0000005 in the title's own code, its crash log says the game was paused). The
+/// value still goes to `settings.ini` and takes effect at the next start.
+const RESTART_ONLY: &[&str] = &["shadow_alpha_tinted_shadows"];
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
@@ -694,19 +700,23 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
-                .to_owned()
+    let when = if RESTART_ONLY.contains(&def.key) {
+        "at the next start (a live change of this one crashes the game)".to_owned()
+    } else {
+        match opt.when(s.live) {
+            w @ (When::Now | When::Reset) if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+                if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
+                    .to_owned()
+            }
+            w @ (When::Now | When::Reset) => {
+                opt.queued = Some(to);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
+            }
+            When::Start(why) => format!("at the next start ({why})"),
         }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
-        }
-        When::Start(why) => format!("at the next start ({why})"),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
