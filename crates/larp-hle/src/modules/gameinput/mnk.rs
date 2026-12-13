@@ -565,8 +565,35 @@ fn is_unbound(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "" | "none" | "unbound" | "off")
 }
 
+/// `Compat` из bindings.ini: `Some(...)`, если строка есть, иначе `None`.
+/// Некорректное значение отклоняет файл, как и у остальных переключателей.
+fn compat_from_file(file: &str) -> Result<Option<bool>, String> {
+    for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some((out, input)) = line.split_once('=')
+            && out.trim().eq_ignore_ascii_case("Compat")
+        {
+            return flag(input).map(Some).ok_or_else(|| format!("line {}: {}", i + 1, line));
+        }
+    }
+    Ok(None)
+}
+
+/// `LARP_MNK_COMPAT`: переменная окружения сильнее файла.
+fn compat_from_env() -> Option<bool> {
+    std::env::var("LARP_MNK_COMPAT").ok().and_then(|v| flag(&v))
+}
+
 struct Bindings {
     enabled: bool,
+    /// Совместимость с 0.5.5-0.6.3 (`Compat = 1` или `LARP_MNK_COMPAT=1`): кнопка
+    /// геймпада нажимается буквально, без пересчёта по активному пресету
+    /// контроллера, а у одноклавишных действий сохраняется весь список клавиш.
+    compat: bool,
+    /// Лишние клавиши одноклавишного действия в режиме совместимости:
+    /// `(клавиша из списка, первая клавиша действия)`. Нажатие первой считается
+    /// нажатием действия.
+    compat_keys: Vec<(u8, u8)>,
     buttons: Vec<(u8, u32)>,
     /// Directly reachable digital buttons and triggers, before layout routing.
     bound_pad: u32,
@@ -960,8 +987,19 @@ fn primary_key(input: &str) -> Option<u8> {
 fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     let mut has_actions = false;
     let mut explicit_layout = false;
+    // `Compat` читаем заранее: строка может стоять где угодно в файле, а
+    // разбор одноклавишных действий зависит от режима. Переменная окружения
+    // сильнее файла, как и у остальных настроек.
+    let mut compat = compat_from_file(file)?;
+    if let Some(env) = compat_from_env() {
+        compat = Some(env);
+    }
+    let compat = compat.unwrap_or(false);
+    let mut compat_keys: Vec<(u8, u8)> = Vec::new();
     let mut b = Bindings {
         enabled: true,
+        compat,
+        compat_keys: Vec::new(),
         buttons: Vec::new(),
         bound_pad: 0,
         axes: Default::default(),
@@ -999,6 +1037,11 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         let out = out.trim();
         if out.eq_ignore_ascii_case("Enabled") {
             b.enabled = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        // Разобран заранее в compat_from_file; здесь только пропускаем строку.
+        if out.eq_ignore_ascii_case("Compat") {
+            flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Sensitivity") {
@@ -1055,6 +1098,19 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         let mut single = || {
             has_actions = true;
+            if compat && !is_unbound(input) {
+                // Режим совместимости: список не обрезается. Первая клавиша
+                // становится значением действия, остальные нажимают её же.
+                let mut keys =
+                    input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
+                let first = keys.remove(0);
+                for extra in keys {
+                    if extra != first {
+                        compat_keys.push((extra, first));
+                    }
+                }
+                return Ok::<u8, String>(first);
+            }
             let value = primary_key(input).ok_or_else(err)?;
             if input.contains(',') {
                 tracing::warn!(action = out, "bindings.ini: using the first key for a single-key action");
@@ -1201,6 +1257,18 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         } else if b.buttons.iter().any(|&(vk, button)| button == bit && reserved_land_key(&b, vk)) {
             b.land_literals.push(source);
         }
+    }
+    // A held X prompt needs a usable key even if the rider moved or
+    // disabled the handbrake. Horn and lean still consume their keys.
+    if b.buttons.iter().any(|&(vk, bit)| bit == X && reserved_land_key(&b, vk)) {
+        b.land_literals.push(7);
+    }
+    b.compat_keys = compat_keys;
+    if b.compat {
+        tracing::info!(
+            compat_keys = b.compat_keys.len(),
+            "bindings.ini: compat mode on (0.5.5-0.6.3 input: literal pad buttons and full key lists)"
+        );
     }
     Ok((b, has_actions, explicit_layout))
 }
@@ -2169,6 +2237,14 @@ fn eval_pad(
     gameplay_controls: GameplayControls,
 ) -> PadState {
     let in_world = ui == UiMode::None;
+    // Режим совместимости: кнопки нажимаются буквально, как в 0.5.5-0.6.3,
+    // без пересчёта по активному пресету контроллера и без отпускания общей
+    // клавиши A между тактами автоспринта.
+    let gameplay_controls = if b.compat {
+        GameplayControls { layout: PadLayout::default(), sprint_tap_release: false, ..gameplay_controls }
+    } else {
+        gameplay_controls
+    };
     // Flight axes and gear remain available during Quick Navigation. Only
     // yaw and the Space override yield to the overlay.
     let flying = in_world && seat == Seat::AircraftPilot;
@@ -2362,7 +2438,7 @@ fn eval_pad(
     }
     let (left_x, left_y) = normalize_unit_circle(move_right - move_left, left_y);
     let (look_x, look_y) = normalize_unit_circle(look_right - look_left, look_up - look_down);
-    PadState {
+    let pad = PadState {
         buttons,
         left_trigger,
         right_trigger,
@@ -2371,7 +2447,9 @@ fn eval_pad(
         // Keyboard look keys override the mouse while held; normalized to unit circle.
         right_x: if look_x != 0.0 || look_y != 0.0 { look_x } else { mouse_stick[0] },
         right_y: if look_x != 0.0 || look_y != 0.0 { look_y } else { mouse_stick[1] },
-    }
+    };
+    debug_pad(b, seat, &pad);
+    pad
 }
 
 fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool) -> u8 {
@@ -2466,7 +2544,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
         _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && mouse_buttons & (1 << vk) != 0,
-        _ => key_held(keys, vk),
+        _ => alias_held(b, vk, |key| key_held(keys, key)),
     };
 
     // Hold `RightStickMouse` (default Alt) under `NativeAim = 1` to temporarily
@@ -2587,12 +2665,34 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         gameplay_controls.layout = selected;
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
-        foot_caps(selected)
+    let caps = if on_foot {
+        gameplay_controls.layout = selected;
+        gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
+        gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
+        if b.compat {
+            // Compat mode: the labels must name the key that really presses
+            // the button, so they skip the routed layout like eval_pad does.
+            use larp_game::prompts::KeyCapLayout;
+            KeyCapLayout::foot(|source| source)
+        } else {
+            foot_caps(selected)
+        }
     } else if route_driving {
         gameplay_controls.layout = selected;
-        driving_caps(b, seat, gameplay_controls.layout)
+        if b.compat {
+            use larp_game::prompts::KeyCapLayout;
+            KeyCapLayout::driving_with_literals(
+                |source: u8| Some(source),
+                b.land_literals.as_slice(),
+            )
+        } else {
+            driving_caps(b, seat, gameplay_controls.layout)
+        }
     } else if in_world && seat == Seat::AircraftPilot && !quick_nav && !radial_wheel {
         b.flight.caps
+    } else {
+        larp_game::prompts::KeyCapLayout::default()
+    };
     } else {
         larp_game::prompts::KeyCapLayout::default()
     };
@@ -2631,6 +2731,44 @@ fn key_sides(vk: u8) -> [u8; 2] {
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
     let sides = key_sides(vk);
     keys.iter().any(|k| sides.contains(&k.virtual_key))
+}
+
+/// Whether `vk` is held, counting the extra keys of a single-key action in
+/// compat mode: they count as the action's first key.
+fn alias_held(b: &Bindings, vk: u8, held: impl Fn(u8) -> bool) -> bool {
+    held(vk) || (b.compat && b.compat_keys.iter().any(|&(from, to)| to == vk && held(from)))
+}
+
+/// `LARP_MNK_DEBUG=1`: log the pad mask the bindings produce, so the button a key
+/// really presses can be checked in game (routing on and off).
+fn debug_pad(b: &Bindings, seat: Seat, pad: &PadState) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("LARP_MNK_DEBUG").ok().and_then(|v| flag(&v)) == Some(true)
+    });
+    if !on {
+        return;
+    }
+    static LAST: OnceLock<Mutex<(Instant, u32)>> = OnceLock::new();
+    let cell = LAST.get_or_init(|| Mutex::new((Instant::now(), u32::MAX)));
+    let now = Instant::now();
+    let mut last = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if pad.buttons == last.1 && now.duration_since(last.0) < Duration::from_secs(10) {
+        return;
+    }
+    *last = (now, pad.buttons);
+    tracing::info!(
+        compat = b.compat,
+        seat = ?seat,
+        buttons = format_args!("{:#x}", pad.buttons),
+        lt = pad.left_trigger,
+        rt = pad.right_trigger,
+        lx = pad.left_x,
+        ly = pad.left_y,
+        rx = pad.right_x,
+        ry = pad.right_y,
+        "input debug: pad state from bindings"
+    );
 }
 
 /// A sprint click starts this long after the player starts moving (the
@@ -5059,5 +5197,53 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn compat_keeps_every_key_of_a_single_key_action() {
+        // Обычный режим: список урезается до первой клавиши (поведение 0.7.0).
+        let stock = parse("Handbrake = Space, Tab\nMoveUp = W\n").expect("stock parses");
+        assert!(!stock.compat);
+        assert_eq!(stock.handbrake, 0x20);
+        assert!(stock.compat_keys.is_empty());
+
+        // Режим совместимости: работает весь список.
+        let compat = parse("Compat = 1\nHandbrake = Space, Tab\nDive = Ctrl, Z\nMoveUp = W\n")
+            .expect("compat parses");
+        assert!(compat.compat);
+        assert_eq!(compat.handbrake, 0x20);
+        assert_eq!(compat.native_actions.dive, 0x11);
+        assert_eq!(compat.compat_keys, [(0x09, 0x20), (b'Z', 0x11)]);
+
+        // Нажатие лишней клавиши считается нажатием действия.
+        let keys = [ks(0x09)];
+        let held = |vk: u8| alias_held(&compat, vk, |key| key_held(&keys, key));
+        assert!(held(0x20));
+        assert!(!held(0x11));
+        let plain = parse("Handbrake = Space, Tab\nMoveUp = W\n").expect("stock parses");
+        let held_stock = |vk: u8| alias_held(&plain, vk, |key| key_held(&keys, key));
+        assert!(!held_stock(0x20));
+    }
+
+    #[test]
+    fn compat_presses_pad_buttons_literally_like_older_builds() {
+        // Пресет 0.7.0 пересчитывает кнопки (LS -> B в этом примере), из-за чего
+        // клавиша, привязанная к LS, нажимала присед вместо бега.
+        let controls = GameplayControls {
+            layout: PadLayout::with_routes(&[(6, 10), (10, 5)]),
+            ..Default::default()
+        };
+        let keys = [ks(0xA0)];
+        let press = |b: &Bindings| {
+            let held = |vk: u8| alias_held(b, vk, |key| key_held(&keys, key));
+            eval_pad(
+                b, held, &keys, Seat::None, false, false, UiMode::None, PadState::default(),
+                0, [0.0; 2], controls,
+            ).buttons
+        };
+        let stock = parse("LS = Shift\nMoveUp = W\n").expect("stock parses");
+        assert_eq!(press(&stock), B);
+        let compat = parse("Compat = 1\nLS = Shift\nMoveUp = W\n").expect("compat parses");
+        assert_eq!(press(&compat), LEFT_STICK);
     }
 }
