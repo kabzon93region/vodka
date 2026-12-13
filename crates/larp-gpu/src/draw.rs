@@ -5020,6 +5020,7 @@ impl State {
                 return false;
             }
             STORES.set(t.stores);
+            crate::audit::stage(stage.shader.stage, &stage.shader.hash, compute);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -5038,6 +5039,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
+            crate::audit::end_stage();
             STORES.set(true);
             if plan.lists && list_view.is_none() {
                 self.scratch.made = made;
@@ -5353,6 +5355,7 @@ impl State {
                         }
                         continue;
                     };
+                    crate::audit::root(address, size);
                     if srv {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
@@ -10743,6 +10746,7 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     let mut found = drawstat::OTHER;
     const UNORDERED_ACCESS: u32 = 0x8;
+    crate::audit::view(view);
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]

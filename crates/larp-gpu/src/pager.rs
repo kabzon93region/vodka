@@ -156,6 +156,62 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// The arena `[base, base + size)`, `(0, 0)` before [`open`]: what the
+/// diagnostics name beside the addresses they ask about.
+pub(crate) fn arena() -> (usize, usize) {
+    (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed))
+}
+
+/// Whether every page of `[at, at + len)` that lies in the arena is committed
+/// right now (`crate::audit`): a draw reading a page the host has given back
+/// reads zeros or another owner's bytes. True outside the arena, and before
+/// the arena is open: the question is the streamed memory's. Reads one atomic
+/// word a page and takes no lock, so a draw may ask it while it records.
+pub(crate) fn committed(at: usize, len: usize) -> bool {
+    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    if size == 0 {
+        return true;
+    }
+    let Some(bits) = COMMITTED_BITS.get() else {
+        return true;
+    };
+    let Some(from) = at.checked_sub(base) else {
+        return true;
+    };
+    if from >= size {
+        return true;
+    }
+    let end = at
+        .saturating_add(len.max(1))
+        .saturating_sub(base)
+        .clamp(from.saturating_add(1), size);
+    for page in (from / PAGE)..=(end.saturating_sub(1) / PAGE) {
+        let (word, bit) = (page / 64, page % 64);
+        match bits.get(word) {
+            Some(word) if word.load(Relaxed) & (1u64 << bit) != 0 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Sets or clears the committed bits of `[page, page + pages)`.
+fn mark_committed(page: u32, pages: u32, on: bool) {
+    let Some(bits) = COMMITTED_BITS.get() else {
+        return;
+    };
+    for p in page..page.saturating_add(pages) {
+        let (word, bit) = ((p / 64) as usize, p % 64);
+        if let Some(word) = bits.get(word) {
+            if on {
+                word.fetch_or(1u64 << bit, Relaxed);
+            } else {
+                word.fetch_and(!(1u64 << bit), Relaxed);
+            }
+        }
+    }
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, and `budget` the launch's category-scaling target.
@@ -289,6 +345,9 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    let words = (pages as usize).div_ceil(64);
+    let bits: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let _ = COMMITTED_BITS.set(bits);
     lower_categories();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
@@ -735,6 +794,7 @@ impl State {
     fn commit(&mut self, page: u32, pages: u32) -> bool {
         if self.all_kept(page, pages) {
             self.unkeep(page, pages);
+            mark_committed(page, pages, true);
             return true;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
@@ -755,6 +815,7 @@ impl State {
         }
         add(COMMITS, 1);
         let kept_taken = self.unkeep(page, pages);
+        mark_committed(page, pages, true);
         COMMITTED.fetch_add(len as u64 - u64::from(kept_taken) * PAGE as u64, Relaxed);
         true
     }
@@ -778,6 +839,7 @@ impl State {
             return false;
         }
         add(DECOMMITS, 1);
+        mark_committed(page, pages, false);
         COMMITTED.fetch_sub(len as u64, Relaxed);
         true
     }
@@ -1491,6 +1553,13 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// Committed pages of the arena, one bit per 64 KiB page, for [`committed`]:
+/// the diagnostics ask whether a draw still reads a range the host has taken
+/// away. A bit goes up where the pages are committed (the host's
+/// `VirtualAlloc`, or the kept ones) and down where the host returned them;
+/// pages kept for reuse stay committed and keep theirs.
+static COMMITTED_BITS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);

@@ -22,6 +22,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
+/// Diagnostics: draws that read streamed memory the host has given back.
+mod audit;
 mod texheap;
 mod barriers;
 mod byteviews;
@@ -65,6 +67,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 pub mod capture;
+pub mod artifacts;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
