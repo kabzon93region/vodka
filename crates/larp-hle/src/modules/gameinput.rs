@@ -458,6 +458,23 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
     held | back
 }
 
+/// Artifacts (`LARP_ARTIFACT_DIR`, off by default): F3 marks "the stripes are
+/// here": the moment, the card's memory, the journal's tail and a captured
+/// frame. The title is not given the key while the flag is on.
+fn artifact_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F3: u8 = 0x72;
+    if !larp_gpu::artifacts::on() {
+        return keys;
+    }
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F3);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::artifacts::mark("hotkey F3");
+    }
+    keys.retain(|k| k.virtual_key != F3);
+    keys
+}
+
 fn menu_back_buttons(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> u32 {
     const { assert!(PADS + 1 == crate::settings::BACK_PADS) }
     pads.iter().chain([&hid]).enumerate().fold(0, |bits, (slot, pad)| {
@@ -1744,7 +1761,7 @@ impl Hub {
         } else {
             Default::default()
         };
-        let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
+        let (pad, keys) = menu_input(host_pad, perf_key(artifact_key(keys)), back);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
