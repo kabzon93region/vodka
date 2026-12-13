@@ -15029,6 +15029,8 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                // Artifacts (`LARP_ARTIFACT_DIR`): a hitch this long saves its frame and a CSV row.
+                crate::artifacts::on_hitch(f64::from(dt_us) / 1000.0, frame_draws);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -15197,6 +15199,7 @@ impl Meter {
             }
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
+            crate::audit::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]

@@ -2368,8 +2368,11 @@ fn refused_kind(view: &View) -> usize {
 /// `crate::formatviews`: a view in another format there is a view of the
 /// texture the host writes there, while one does); none for another view
 /// of a texture.
-fn range(view: &View) -> Option<(u64, u64)> {
+pub(crate) fn range(view: &View) -> Option<(u64, u64)> {
     match view {
+        View::Constant(address, size) => {
+            Some((*address, address.saturating_add(u64::from(*size).max(1))))
+        }
         View::Placed(false, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some((address, address.saturating_add(1)))
