@@ -399,6 +399,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
+    // Artifacts (`LARP_ARTIFACT_DIR`): the card's memory once a second, and the
+    // same line kept for a mark. Off by default: nothing is computed.
+    if frame % 30 == 0
+        && crate::artifacts::on()
+        && let Some(s) = summary_figures(p.level, used, budget, refused)
+    {
+        crate::artifacts::memory_row(&s.row());
+        if let Ok(mut g) = LAST_LINE.lock() {
+            *g = Some(s.line());
+        }
+    }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
@@ -432,14 +443,75 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
-/// The card's memory in one line, in every build: the use against the
-/// budget and target, the streamed textures' heaps and what they hold, the
-/// compaction (`crate::mips` `compact`), the pool and the pressure. The
-/// figures a run on a small card is judged by.
-/// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+/// The figures a summary line, a CSV row and a mark are made of.
+struct SummaryFigures {
+    pools: String,
+    free_mb: u64,
+    card_mb: u64,
+    budget_mb: u64,
+    target_mb: u64,
+    heaps_mb: u64,
+    taken_mb: u64,
+    kept_mb: u64,
+    moved: u64,
+    moved_mb: u64,
+    dropped: u64,
+    no_room: u64,
+    pool_mb: u64,
+    pool_budget_mb: u64,
+    refused: u64,
+    level: u32,
+    pipelines: u64,
+}
+
+impl SummaryFigures {
+    /// The line [`summary_line`] answers with.
+    fn line(&self) -> String {
+        format!(
+            "pools={} card_mb={} budget_mb={} target_mb={} heaps_mb={} taken_mb={} kept_mb={} pool_mb={} pool_budget_mb={} refused={} level={} pipelines={}",
+            self.pools,
+            self.card_mb,
+            self.budget_mb,
+            self.target_mb,
+            self.heaps_mb,
+            self.taken_mb,
+            self.kept_mb,
+            self.pool_mb,
+            self.pool_budget_mb,
+            self.refused,
+            self.level,
+            self.pipelines
+        )
+    }
+
+    /// A row of `artifacts-mem.csv`, in the header's order.
+    fn row(&self) -> String {
+        let pools = self.pools.replace(',', ";");
+        format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            crate::artifacts::now_seconds(),
+            crate::artifacts::since_start_ms(),
+            self.card_mb,
+            self.budget_mb,
+            self.pool_mb,
+            self.pool_budget_mb,
+            self.free_mb,
+            self.heaps_mb,
+            self.taken_mb,
+            self.kept_mb,
+            self.dropped,
+            self.no_room,
+            self.refused,
+            self.level,
+            self.pipelines,
+            pools
+        )
+    }
+}
+
+fn summary_figures(level: u32, pool: u64, pool_budget: u64, refused: u64) -> Option<SummaryFigures> {
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else { return };
+    let f = figures()?;
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
@@ -452,26 +524,70 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
-    tracing::info!(
-        pools = %pools,
-        free_in_layer_heaps_mb = free,
-        card_mb = mb(f.used),
-        budget_mb = mb(f.budget),
-        target_mb = mb(f.target()),
-        heaps_mb = mb(heaps),
-        taken_mb = mb(taken),
-        kept_mb = mb(crate::mips::kept_bytes()),
+    Some(SummaryFigures {
+        pools,
+        free_mb: free,
+        card_mb: mb(f.used),
+        budget_mb: mb(f.budget),
+        target_mb: mb(f.target()),
+        heaps_mb: mb(heaps),
+        taken_mb: mb(taken),
+        kept_mb: mb(crate::mips::kept_bytes()),
         moved,
-        moved_mb = mb(moved_bytes),
+        moved_mb: mb(moved_bytes),
         dropped,
         no_room,
-        pool_mb = mb(pool),
-        pool_budget_mb = mb(pool_budget),
+        pool_mb: mb(pool),
+        pool_budget_mb: mb(pool_budget),
         refused,
         level,
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
-        pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        pipelines: { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+    })
+}
+
+/// The card's last summary figures, for an artifact mark.
+static LAST_LINE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The card's memory in a short line now (the last sample, or a fresh one).
+pub(crate) fn summary_line() -> String {
+    if let Ok(g) = LAST_LINE.lock()
+        && let Some(line) = g.as_ref()
+    {
+        return line.clone();
+    }
+    let level = PRESSURE_LEVEL.load(Relaxed) as u32;
+    let (pool, pool_budget) =
+        crate::pager::pressure_sample().map_or((0, 0), |(_, used, budget)| (used, budget));
+    summary_figures(level, pool, pool_budget, 0).map_or_else(|| "no memory sample yet".to_owned(), |s| s.line())
+}
+
+/// The card's memory in one line, in every build: the use against the
+/// budget and target, the streamed textures' heaps and what they hold, the
+/// compaction (`crate::mips` `compact`), the pool and the pressure. The
+/// figures a run on a small card is judged by.
+/// (LarpCity PR #5691.)
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+    let Some(s) = summary_figures(level, pool, pool_budget, refused) else { return };
+    tracing::info!(
+        pools = %s.pools,
+        free_in_layer_heaps_mb = s.free_mb,
+        card_mb = s.card_mb,
+        budget_mb = s.budget_mb,
+        target_mb = s.target_mb,
+        heaps_mb = s.heaps_mb,
+        taken_mb = s.taken_mb,
+        kept_mb = s.kept_mb,
+        moved = s.moved,
+        moved_mb = s.moved_mb,
+        dropped = s.dropped,
+        no_room = s.no_room,
+        pool_mb = s.pool_mb,
+        pool_budget_mb = s.pool_budget_mb,
+        refused = s.refused,
+        level = s.level,
+        pipelines = s.pipelines,
         "card memory summary"
     );
 }

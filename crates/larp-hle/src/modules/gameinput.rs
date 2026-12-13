@@ -416,6 +416,23 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Artifacts (`LARP_ARTIFACT_DIR`, off by default): F3 marks "the stripes are
+/// here": the moment, the card's memory, the journal's tail and a captured
+/// frame. The title is not given the key while the flag is on.
+fn artifact_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F3: u8 = 0x72;
+    if !larp_gpu::artifacts::on() {
+        return keys;
+    }
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F3);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::artifacts::mark("hotkey F3");
+    }
+    keys.retain(|k| k.virtual_key != F3);
+    keys
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
@@ -1615,7 +1632,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let (pad, keys) = menu_input(host_pad, perf_key(artifact_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
