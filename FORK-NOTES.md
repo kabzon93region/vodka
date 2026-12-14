@@ -1,10 +1,11 @@
-# Fork: v0.7.0 + opt-in input compatibility, artifact tracking, residency audit
+# Fork: v0.7.2 + opt-in input compatibility, artifact tracking, residency audit
 
-This is a fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) at tag `v0.7.0`
-(`ad61e45734ef790fe2de3f16e425eb566e48fc2d`). The licence is unchanged: GPL-3.0.
+This is a fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) at tag `v0.7.2`
+(`de205b31723ff73225c14533cda29f6132534ee6`). The licence is unchanged: GPL-3.0.
+The same three changes were first written against v0.7.0 and moved onto v0.7.2.
 
 Three things are added, all off unless a flag asks for them. Nothing else behaves
-differently from 0.7.0.
+differently from 0.7.2.
 
 ## 1. Literal keyboard mode (`Compat`)
 
@@ -19,11 +20,13 @@ or the same from the environment: `LARP_MNK_COMPAT=1` (the variable wins over th
 With it on, keys and the on-screen caps use `bindings.ini` literally, the way 0.5.5-0.6.3
 did: a key sends its own pad button instead of following the title's live pad layout, the
 caps name the key that actually works, and a binding with several keys keeps every key
-(`A = Enter, Space` answers to both). With it off, 0.7.0 behaviour is untouched.
+(`A = Enter, Space` answers to both). With it off, 0.7.2 behaviour is untouched.
 
-Why: 0.7.0 resolves keyboard keys through the active controller layout, so a key can land on
-another action's button (Shift on crouch), two dialog choices can name the same key, and a
-list keeps only its first key. Upstream tracks this in issues #1304, #1202 and #1611.
+Why: 0.7.2 already reads older custom bindings literally when the file does not ask for
+automatic layout changes (`AutoPadLayout = 0`, the default for a file that differs from the
+stock layout), but it still keeps only the first key of a single-key action. `Compat` keeps
+the full list and also covers the caps. Upstream tracks the routing in issues #1304, #1202
+and #1611.
 
 Changed file: `crates/larp-hle/src/modules/gameinput/mnk.rs`.
 
@@ -52,19 +55,21 @@ Changed files: `crates/larp-gpu/src/audit.rs` (new), `pager.rs`, `draw.rs`, `hos
 
 ## Build
 
-Rust 1.98.1 (the pinned toolchain), MSVC x64, and `dxc` on `PATH`:
+Rust 1.98.1 (the pinned toolchain), MSVC x64, and a `dxc` that knows `-HV 2021`
+(1.10 or newer; the Windows SDK one does not) in the `DXC` variable:
 
 ```
 cargo build --profile release -p larp
 ```
 
-The result is `target/release/vodka.exe`, dropped into a 0.7.0 runtime folder in place of
-the stock one.
+The result is `target/release/vodka.exe`, dropped into a 0.7.2 runtime folder in place of
+the stock one. `prepare-shaders` in the same binary pre-warms the 0.7.2 cache before the
+first run, which otherwise rebuilds shader translations once (new VSH5 format).
 
 ## Notes
 
 - GPL-3.0: the modified files are listed above per commit, with the date of the change
-  (13 Dec 2026). The full corresponding source is this branch.
+  (14 Dec 2026 for the 0.7.2 port). The full corresponding source is this branch.
 - No game files and no third-party DLLs are part of this repository; they stay
   where their own licences put them.
 - These changes are local diagnostics tools. Upstream is the place for fixes that
